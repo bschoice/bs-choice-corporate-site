@@ -46,6 +46,11 @@ class Doc(HTMLParser):
 def scan(root):
     root=root.resolve()
     pages={p.relative_to(root).as_posix():p for p in sorted(root.rglob('*.html')) if p.is_file() and not any(x.startswith('.') for x in p.relative_to(root).parts)}
+    # Search Console verification files are machine-readable tokens, not content pages.
+    skipped=[]
+    for rel,path in list(pages.items()):
+        if re.fullmatch(r'google[0-9a-fA-F]+\.html',rel) and path.read_text(encoding='utf-8').strip() == 'google-site-verification: '+rel:
+            skipped.append(rel);del pages[rel]
     docs={}; errors=[]; warnings=[]; external=set()
     for rel,p in pages.items():
         d=Doc()
@@ -75,9 +80,9 @@ def scan(root):
                 if tag=='a' and u.fragment and target in docs and unquote(u.fragment) not in docs[target].ids:
                     errors.append(f'{rel}: missing anchor {value}')
             except ValueError as e:errors.append(f'{rel}: invalid URL {value}: {e}')
-    return {'pages':list(pages),'errors':sorted(set(errors)),'warnings':sorted(set(warnings)),'external_links':sorted(external)}
+    return {'pages':list(pages),'errors':sorted(set(errors)),'warnings':sorted(set(warnings)),'external_links':sorted(external),'skipped_verification_files':skipped}
 
-def browser_audit(root,out,paths,chromium):
+def browser_audit(root,out,paths,chromium,allow_google_fonts=False):
     from playwright.sync_api import sync_playwright
     class Quiet(SimpleHTTPRequestHandler):
         def log_message(self,*a):pass
@@ -96,13 +101,16 @@ def browser_audit(root,out,paths,chromium):
                     issues=[]; blocked=[]
                     def route(r):
                         req=r.request
-                        if req.method in ('GET','HEAD') and req.url.startswith(origin+'/'):r.continue_()
+                        u=urlsplit(req.url)
+                        fonts=allow_google_fonts and u.scheme=='https' and ((u.netloc=='fonts.googleapis.com' and u.path in ('/css','/css2') and req.resource_type=='stylesheet') or (u.netloc=='fonts.gstatic.com' and req.resource_type=='font'))
+                        if req.method in ('GET','HEAD') and (req.url.startswith(origin+'/') or fonts):r.continue_()
                         elif req.url.startswith(('data:','blob:')):r.continue_()
                         else:blocked.append(req.url);r.abort()
                     context.route('**/*',route)
                     page=context.new_page()
                     page.on('pageerror',lambda err:issues.append(str(err)))
-                    page.on('response',lambda resp:issues.append(f'HTTP {resp.status} {resp.url}') if resp.status>=400 and resp.url.startswith(origin+'/') else None)
+                    page.on('response',lambda resp:issues.append(f'HTTP {resp.status} {resp.url}') if resp.status>=400 and (resp.url.startswith(origin+'/') or (allow_google_fonts and urlsplit(resp.url).netloc in ('fonts.googleapis.com','fonts.gstatic.com'))) else None)
+                    page.on('requestfailed',lambda req:issues.append(f'Request failed {req.url}: {req.failure}') if allow_google_fonts and urlsplit(req.url).netloc in ('fonts.googleapis.com','fonts.gstatic.com') else None)
                     page.goto(origin+'/'+path,wait_until='load',timeout=20000)
                     page.evaluate('Promise.race([document.fonts.ready,new Promise(r=>setTimeout(r,3000))])')
                     page.evaluate('async()=>{for(let y=0;y<document.documentElement.scrollHeight&&y<60000;y+=window.innerHeight){window.scrollTo(0,y);await new Promise(r=>requestAnimationFrame(r))}window.scrollTo(0,0)}')
@@ -116,7 +124,7 @@ def browser_audit(root,out,paths,chromium):
     return reports
 
 def main():
-    p=ArgumentParser(description=__doc__);p.add_argument('root',type=Path);p.add_argument('--out',type=Path,required=True);p.add_argument('--browser',action='store_true');p.add_argument('--chromium',help='Explicit local Chromium executable, only if installed');p.add_argument('--page',action='append',help='HTML path(s) relative to root; default all discovered pages');a=p.parse_args()
+    p=ArgumentParser(description=__doc__);p.add_argument('root',type=Path);p.add_argument('--out',type=Path,required=True);p.add_argument('--browser',action='store_true');p.add_argument('--allow-google-fonts',action='store_true',help='Allow read-only Google Fonts CSS and font files; all other external requests blocked');p.add_argument('--chromium',help='Explicit local Chromium executable, only if installed');p.add_argument('--page',action='append',help='HTML path(s) relative to root; default all discovered pages');a=p.parse_args()
     root=a.root.resolve();out=a.out.resolve()
     if not root.is_dir() or out.is_relative_to(root):p.error('Use a site copy directory and report directory outside it')
     out.mkdir(parents=True,exist_ok=True)
@@ -126,7 +134,7 @@ def main():
         try:
             paths=a.page or result['static']['pages']
             if any(path not in result['static']['pages'] for path in paths):raise ValueError('Unknown --page')
-            result['browser']=browser_audit(root,out,paths,a.chromium)
+            result['browser']=browser_audit(root,out,paths,a.chromium,a.allow_google_fonts)
             result['browser_status']='completed'
             if any(x['metrics']['issues'] or x['js_http_errors'] for x in result['browser']):code=1
             if any(x['blocked_external'] for x in result['browser']):result['browser_status']='incomplete_external_resources_blocked';code=2 if code==0 else code
