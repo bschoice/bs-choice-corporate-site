@@ -1,0 +1,64 @@
+name: Corporate website QA (non-deploying)
+on:
+  push:
+    branches:
+      - 'qa/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install isolated browser test dependencies
+        run: |
+          python -m pip install playwright==1.62.0
+          python -m playwright install --with-deps chromium
+      - name: Self-test the QA engine on normal and intentionally broken fixtures
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/qa-fixtures/good" "$RUNNER_TEMP/qa-fixtures/bad"
+          cat > "$RUNNER_TEMP/qa-fixtures/good/index.html" <<'EOF'
+          <!doctype html><html lang="ja"><head><title>Good</title><meta name="description" content="test"><meta name="viewport" content="width=device-width"></head><body style="margin:0"><h1>Good</h1><p id="contact">Contact</p><a href="#contact">Contact</a></body></html>
+          EOF
+          cat > "$RUNNER_TEMP/qa-fixtures/bad/index.html" <<'EOF'
+          <!doctype html><html lang="ja"><head><title>Bad</title><meta name="viewport" content="width=device-width"></head><body style="margin:0"><h1>Bad</h1><div style="width:600px;height:5px"></div><p id="dup">1</p><p id="dup">2</p><a href="#missing">Missing</a><img src="missing.png"></body></html>
+          EOF
+          python qa/corporate_qa.py "$RUNNER_TEMP/qa-fixtures/good" --out "$RUNNER_TEMP/qa-results/good" --browser
+          set +e
+          python qa/corporate_qa.py "$RUNNER_TEMP/qa-fixtures/bad" --out "$RUNNER_TEMP/qa-results/bad" --browser
+          code=$?
+          set -e
+          test "$code" = 1
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          root=Path(os.environ["RUNNER_TEMP"])/"qa-results"
+          good=json.loads((root/"good/report.json").read_text())
+          bad=json.loads((root/"bad/report.json").read_text())
+          assert good["browser_status"]==bad["browser_status"]=="completed"
+          assert len(good["browser"])==len(bad["browser"])==6
+          assert all(not x["metrics"]["issues"] for x in good["browser"])
+          for x in bad["browser"]:
+              issues={v["code"] for v in x["metrics"]["issues"]}
+              assert {"duplicate-id","broken-anchor","missing-alt","image-failed"}<=issues,issues
+              if x["width"]<600: assert "overflow" in issues
+          print("Browser engine: 12/12 fixtures met expected outcomes.")
+          PY
+      - name: Audit the preview branch (never deploy)
+        if: success()
+        run: python qa/corporate_qa.py "$GITHUB_WORKSPACE" --out "$RUNNER_TEMP/qa-results/site" --browser
+      - name: Save QA reports and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: website-qa
+          path: ${{ runner.temp }}/qa-results/
+          retention-days: 7
+          if-no-files-found: warn
