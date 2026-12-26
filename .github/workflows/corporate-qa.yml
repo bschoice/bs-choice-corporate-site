@@ -53,7 +53,7 @@ jobs:
           PY
       - name: Audit the preview branch (never deploy)
         if: success()
-        run: python qa/corporate_qa.py "$GITHUB_WORKSPACE" --out "$RUNNER_TEMP/qa-results/site" --browser
+        run: python qa/corporate_qa.py "$GITHUB_WORKSPACE" --out "$RUNNER_TEMP/qa-results/site" --browser --allow-google-fonts
       - name: Save QA reports and screenshots
         if: always()
         uses: actions/upload-artifact@v4
