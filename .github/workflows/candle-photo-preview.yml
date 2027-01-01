@@ -1,0 +1,81 @@
+name: Candle photo preview screenshots (non-deploying)
+on:
+  push:
+    branches:
+      - 'qa/candle-photo-preview-capture-20270101'
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        width: [390, 1440]
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install playwright==1.62.0 pillow
+          python -m playwright install --with-deps chromium
+      - name: Capture actual reviewed section screenshots
+        env:
+          WIDTH: ${{ matrix.width }}
+        run: |
+          python - <<'PY'
+          import os, threading, base64, io, math
+          from pathlib import Path
+          from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+          from PIL import Image
+          w=int(os.environ['WIDTH'])
+          h=844 if w==390 else 1000
+          class Quiet(SimpleHTTPRequestHandler):
+              def log_message(self, *args): pass
+          server=ThreadingHTTPServer(('127.0.0.1',0),Quiet)
+          threading.Thread(target=server.serve_forever,daemon=True).start()
+          origin=f'http://127.0.0.1:{server.server_port}'
+          out=Path(os.environ['RUNNER_TEMP'])/'candle-photo-preview'
+          out.mkdir()
+          with sync_playwright() as p:
+              browser=p.chromium.launch()
+              context=browser.new_context(viewport={'width':w,'height':h},device_scale_factor=1,reduced_motion='reduce',service_workers='block')
+              def route(r):
+                  u=urlsplit(r.request.url)
+                  font=u.scheme=='https' and ((u.netloc=='fonts.googleapis.com' and u.path in ('/css','/css2') and r.request.resource_type=='stylesheet') or (u.netloc=='fonts.gstatic.com' and r.request.resource_type=='font'))
+                  if r.request.method in ('GET','HEAD') and (r.request.url.startswith(origin+'/') or font): r.continue_()
+                  else: r.abort()
+              context.route('**/*',route)
+              page=context.new_page()
+              page.goto(origin+'/index.html',wait_until='networkidle')
+              page.locator('#supply').scroll_into_view_if_needed()
+              page.locator('#oem').scroll_into_view_if_needed()
+              page.evaluate("async()=>{await document.fonts.ready; await Promise.all([...document.querySelectorAll('#supply img,#oem img')].map(i=>i.decode())); window.scrollTo(0,0)}")
+              page.wait_for_timeout(250)
+              bounds=page.evaluate("""()=>{let a=document.querySelector('#supply').getBoundingClientRect(),b=document.querySelector('#oem').getBoundingClientRect(); return {top: a.top+scrollY, bottom:b.bottom+scrollY}}""")
+              full=page.screenshot(full_page=True,animations='disabled',type='png')
+              im=Image.open(io.BytesIO(full)).convert('RGB')
+              crop=im.crop((0,max(0,math.floor(bounds['top'])),w,min(im.height,math.ceil(bounds['bottom']))))
+              crop.save(out/f'preview-{w}.png')
+              if w>1100: crop.thumbnail((1100,3000),Image.Resampling.LANCZOS)
+              for quality in (82,73,63,53,43):
+                  buf=io.BytesIO()
+                  crop.save(buf,format='JPEG',quality=quality,optimize=True)
+                  if len(buf.getvalue())<155000: break
+              raw=buf.getvalue()
+              (out/f'preview-{w}.jpg').write_bytes(raw)
+              b64=base64.b64encode(raw).decode()
+              print('PREVIEW_META:',w,crop.size,len(raw))
+              for i in range(0,len(b64),6000): print(f'PREVIEW_B64_{i//6000:04d}:'+b64[i:i+6000])
+              print('PREVIEW_END:',len(b64))
+              browser.close()
+          server.shutdown()
+          PY
+      - uses: actions/upload-artifact@v6
+        with:
+          name: candle-photo-preview-${{ matrix.width }}
+          path: ${{ runner.temp }}/candle-photo-preview/
+          retention-days: 7
