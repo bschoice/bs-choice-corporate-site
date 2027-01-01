@@ -1,0 +1,89 @@
+name: Verify candle photos on public website (read-only)
+on:
+  push:
+    branches:
+      - 'qa/candle-photo-production-check-20270101'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install playwright==1.62.0
+          python -m playwright install --with-deps chromium
+      - name: Verify live HTML and exact image files
+        run: |
+          python - <<'PY'
+          import hashlib, time, urllib.request
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+          from pathlib import Path
+          import os
+          root='https://bs-choice.com'
+          supply='/assets/renewal/supply-candle-landscape-20270101.png'
+          oem='/assets/renewal/oem-hinata-landscape-20270101.png'
+          def get(path):
+              request=urllib.request.Request(root+path,headers={'User-Agent':'Bchoice read-only website verification','Cache-Control':'no-cache'})
+              with urllib.request.urlopen(request,timeout=20) as res:
+                  content=res.read()
+                  assert res.status==200,(path,res.status)
+                  print('HTTP',res.status,path,len(content),flush=True)
+                  return content
+          def verify():
+              h=get('/?v=4071f2c2').decode()
+              d=get('/oem/?v=4071f2c2').decode()
+              assert supply in h and oem in h and oem in d, 'Public HTML is not updated yet'
+              for path,expected in [(supply,'42f47d7a0a0e5ce9fa78c905a091b9171526f233'),(oem,'2fc5d730a3098913db5c95e43ada6f2741b17ce1')]:
+                  content=get(path)
+                  gitsha=hashlib.sha1(('blob '+str(len(content))+'\0').encode()+content).hexdigest()
+                  assert gitsha==expected,(path,gitsha,expected)
+              print('Both live pages reference approved photos; both live image bytes match approved Git blobs.',flush=True)
+          for attempt in range(5):
+              try: verify(); break
+              except Exception as exc:
+                  print('Attempt',attempt+1,str(exc),flush=True)
+                  if attempt==4: raise
+                  time.sleep(12)
+          out=Path(os.environ['RUNNER_TEMP'])/'live-candle-check';out.mkdir()
+          with sync_playwright() as p:
+              browser=p.chromium.launch()
+              for w,h in [(390,844),(1440,1000)]:
+                  context=browser.new_context(viewport={'width':w,'height':h},device_scale_factor=1,reduced_motion='reduce',service_workers='block')
+                  def route(r):
+                      u=urlsplit(r.request.url)
+                      font=u.scheme=='https' and ((u.netloc=='fonts.googleapis.com' and u.path in ('/css','/css2') and r.request.resource_type=='stylesheet') or (u.netloc=='fonts.gstatic.com' and r.request.resource_type=='font'))
+                      if r.request.method in ('GET','HEAD') and (u.scheme=='https' and u.netloc=='bs-choice.com' or font): r.continue_()
+                      else: r.abort()
+                  context.route('**/*',route)
+                  page=context.new_page()
+                  page.goto(root+'/?v=4071f2c2',wait_until='networkidle')
+                  for selector,expected in [('#supply img',supply),('#oem img',oem)]:
+                      img=page.locator(selector)
+                      img.scroll_into_view_if_needed()
+                      img.evaluate('(i)=>i.decode()')
+                      size=img.evaluate('(i)=>({src:i.getAttribute("src"),naturalWidth:i.naturalWidth,naturalHeight:i.naturalHeight,visibleWidth:i.clientWidth,visibleHeight:i.clientHeight})')
+                      assert size['src']==expected and size['naturalWidth']>0 and abs(size['visibleWidth']/size['visibleHeight']-4/3)<.01, size
+                      print('LIVE',w,selector,size,flush=True)
+                  assert page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth+2')
+                  page.screenshot(path=str(out/f'home-{w}.png'),full_page=True,animations='disabled')
+                  page.goto(root+'/oem/?v=4071f2c2',wait_until='networkidle')
+                  img=page.locator('.oem-hero-photo img')
+                  img.evaluate('(i)=>i.decode()')
+                  assert img.get_attribute('src')==oem
+                  page.screenshot(path=str(out/f'oem-{w}.png'),full_page=True,animations='disabled')
+                  print('Live desktop/mobile image delivery verified:',w)
+                  context.close()
+              browser.close()
+          PY
+      - uses: actions/upload-artifact@v6
+        if: success()
+        with:
+          name: live-candle-photo-check
+          path: ${{ runner.temp }}/live-candle-check/
+          retention-days: 7
